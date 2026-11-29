@@ -23,6 +23,7 @@ import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import suwayomi.tachidesk.manga.impl.chapter.updateChapterPersistence
 import suwayomi.tachidesk.manga.impl.util.getMangaDownloadDir
 import suwayomi.tachidesk.manga.model.table.ChapterTable
+import suwayomi.tachidesk.manga.model.table.ChapterUserTable
 import suwayomi.tachidesk.manga.model.table.MangaTable
 import suwayomi.tachidesk.manga.model.table.MangaUserTable
 import xyz.nulldev.androidcompat.util.SafePath
@@ -190,6 +191,28 @@ object ScanManager {
         scope.launch { progressFlow.emit(lastEvent) }
         logger.info { "Starting download mark scan: ${libraryManga.size} manga in library" }
 
+        // The download state the UI shows is the per user one ([ChapterUserTable]), so a chapter only
+        // counts as "already correct" when every user that has the manga in the library is flagged too.
+        val libraryUsersByManga: Map<Int, List<Int>> =
+            transaction {
+                MangaUserTable
+                    .select(MangaUserTable.manga, MangaUserTable.user)
+                    .where { MangaUserTable.inLibrary eq true }
+                    .groupBy(
+                        keySelector = { it[MangaUserTable.manga].value },
+                        valueTransform = { it[MangaUserTable.user].value },
+                    )
+            }
+
+        val downloadedUserFlags: Set<Pair<Int, Int>> =
+            transaction {
+                ChapterUserTable
+                    .select(ChapterUserTable.chapter, ChapterUserTable.user)
+                    .where { ChapterUserTable.isDownloaded eq true }
+                    .map { it[ChapterUserTable.chapter].value to it[ChapterUserTable.user].value }
+                    .toSet()
+            }
+
         var totalChaptersScanned = 0
         var totalErrors = 0
 
@@ -233,8 +256,13 @@ object ScanManager {
             for (chapter in chapters) {
                 totalChaptersScanned++
 
+                val mangaUserIds = libraryUsersByManga[mangaId].orEmpty()
+                val userFlagsUpToDate =
+                    mangaUserIds.isNotEmpty() &&
+                        mangaUserIds.all { userId -> (chapter.id to userId) in downloadedUserFlags }
+
                 // Skip chapters that are already correctly marked as downloaded
-                if (chapter.isDownloaded && chapter.pageCount > 0) {
+                if (chapter.isDownloaded && chapter.pageCount > 0 && userFlagsUpToDate) {
                     chaptersAlreadyCorrect++
                     continue
                 }
@@ -295,7 +323,10 @@ object ScanManager {
                 val wasMarkedDownloaded = !chapter.isDownloaded
                 val wasPageCountWrong = chapter.pageCount != downloadPageCount
 
-                if (wasMarkedDownloaded || wasPageCountWrong) {
+                // Files exist but DB is out of sync — fix it. The per user flags need fixing on their own:
+                // the legacy flag and the page count can already be right while the UI still shows
+                // "not downloaded" because it reads [ChapterUserTable].
+                if (wasMarkedDownloaded || wasPageCountWrong || !userFlagsUpToDate) {
                     val fixed =
                         updateChapterPersistence(
                             chapterId = chapter.id,
@@ -303,6 +334,7 @@ object ScanManager {
                             dbPageCount = chapter.pageCount,
                             downloadPageCount = downloadPageCount,
                             logger = logger,
+                            userIds = mangaUserIds,
                         )
 
                     if (fixed) {

@@ -20,9 +20,11 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
+import org.jetbrains.exposed.v1.jdbc.upsert
 import suwayomi.tachidesk.manga.impl.ChapterDownloadHelper
 import suwayomi.tachidesk.manga.impl.util.source.GetSource.getSourceOrStub
 import suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass
@@ -35,6 +37,12 @@ import kotlin.time.Duration.Companion.minutes
 
 /**
  * Updates chapter download status and page count in the database if they differ from the file system.
+ *
+ * The UI reads the download state from [ChapterUserTable] (per user), not from the legacy
+ * [ChapterTable.isDownloaded] column, so the per user flags have to be written as well, otherwise a
+ * chapter backed by files on disk keeps showing up as "not downloaded".
+ *
+ * @param userIds users the download belongs to; pass `null` to leave the per user flags untouched
  */
 fun updateChapterPersistence(
     chapterId: Int,
@@ -42,8 +50,9 @@ fun updateChapterPersistence(
     dbPageCount: Int,
     downloadPageCount: Int,
     logger: KLogger,
+    userIds: Collection<Int>? = null,
 ): Boolean {
-    if (isMarkedAsDownloaded && dbPageCount == downloadPageCount) {
+    if (isMarkedAsDownloaded && dbPageCount == downloadPageCount && userIds == null) {
         return false
     }
 
@@ -65,8 +74,44 @@ fun updateChapterPersistence(
             clampLastPageReads(chapterId, downloadPageCount)
             needsUpdate = true
         }
+
+        if (userIds != null && markDownloadedForUsers(chapterId, userIds)) {
+            needsUpdate = true
+        }
         needsUpdate
     }
+}
+
+/** Mark the chapter as downloaded for every given user, creating the missing [ChapterUserTable] rows. */
+private fun markDownloadedForUsers(
+    chapterId: Int,
+    userIds: Collection<Int>,
+): Boolean {
+    if (userIds.isEmpty()) {
+        return false
+    }
+
+    val alreadyMarked =
+        ChapterUserTable
+            .select(ChapterUserTable.user)
+            .where {
+                (ChapterUserTable.chapter eq chapterId) and (ChapterUserTable.isDownloaded eq true)
+            }.map { it[ChapterUserTable.user].value }
+            .toSet()
+
+    var changed = false
+    for (userId in userIds.distinct()) {
+        if (userId in alreadyMarked) {
+            continue
+        }
+        ChapterUserTable.upsert(ChapterUserTable.chapter, ChapterUserTable.user) {
+            it[ChapterUserTable.chapter] = chapterId
+            it[ChapterUserTable.user] = userId
+            it[ChapterUserTable.isDownloaded] = true
+        }
+        changed = true
+    }
+    return changed
 }
 
 private fun clampLastPageReads(
@@ -195,6 +240,7 @@ private class ChapterForDownload(
                     dbPageCount,
                     downloadPageCount,
                     log,
+                    userIds = listOf(userId),
                 )
             ) {
                 chapterEntry = freshChapterEntry(optChapterId = chapterId)
