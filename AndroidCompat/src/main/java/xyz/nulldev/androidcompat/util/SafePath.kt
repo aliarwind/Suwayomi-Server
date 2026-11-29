@@ -31,7 +31,10 @@ object SafePath {
             }
         }
 
-        return truncateFilename(sb.toString())
+        // Truncation can leave a trailing dot/space behind ("... [中国翻訳] "), which windows silently
+        // strips when creating the directory: File.mkdirs() then "succeeds" for a different name and every
+        // later write to the original path fails with "FileNotFoundException: Invalid file path".
+        return truncateFilename(sb.toString()).trimEnd('.', ' ')
     }
 
     private fun truncateFilename(filename: String): String {
