@@ -84,6 +84,12 @@ object MangaSearchAliases {
             listOf("口交", "吹箫", "咬"),
             listOf("群交", "乱交", "3p", "多p"),
             listOf("强暴", "强奸", "强干"),
+            // "婊子" is the tag, 碧池 is the transliteration of "bitch" people type instead, ビッチ/bitch are
+            // the Japanese/English spellings (measured on 49k: 婊子 613, びっち 502, bitch 78, 碧池 24, 骚货 3)
+            listOf("婊子", "碧池", "ビッチ", "bitch", "骚货"),
+            // JK is written every way: latin "jk", the Chinese spelling and the Japanese one
+            // (measured: jk 1,941, 女高中生 140, 女子校生 35, 女子高生 21, 女子高中生 2)
+            listOf("jk", "女子高中生", "女子高生", "女子校生", "女高中生", "joshikousei"),
             listOf("婴儿肥", "微胖", "胖"),
             listOf("胶衣", "紧身衣", "皮衣"),
         )

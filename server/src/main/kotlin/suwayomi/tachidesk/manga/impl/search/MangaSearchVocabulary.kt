@@ -47,8 +47,13 @@ object MangaSearchVocabulary {
     /** Tags longer than this are source specific noise rather than reusable search terms. */
     private const val MAX_TAG_LENGTH = 20
 
-    /** Longest word the compound splitter tries to match when a query token is not in the library. */
-    private const val MAX_SEGMENT_LENGTH = 4
+    /**
+     * Longest word the compound splitter tries to match when a query token is not in the library.
+     * Words up to six characters are common concepts ("女子高中生", "女子校生"), and a shorter window
+     * cannot cut "女子高中生婊子" correctly: with four characters the best cover is 女子高中 + 生婊子 + ...
+     * or a three-piece split, never the five character word.
+     */
+    private const val MAX_SEGMENT_LENGTH = 6
 
     /** Query fillers that often get glued to a name ("像武田弘光"); stripped when the token is unknown. */
     private val LEADING_FILLERS = setOf('像', '如', '似', '是', '有', '找', '求', '看')
@@ -181,27 +186,64 @@ object MangaSearchVocabulary {
         token: String,
         texts: List<String>,
     ): TokenTerms {
-        val direct = resolve(token, texts)
-        if (direct != null) {
-            val aliases = MangaSearchAliases.aliasesOf(direct).filter { exists(it, texts) }
-            return TokenTerms(token, listOf((listOf(direct) + aliases).distinct()))
-        }
+        val concept = conceptOf(token, texts)
+        if (concept.isNotEmpty()) return TokenTerms(token, listOf(concept))
 
-        val aliases = MangaSearchAliases.aliasesOf(token).filter { exists(it, texts) }
-        if (aliases.isNotEmpty()) return TokenTerms(token, listOf(aliases))
-
-        // Chinese has no word boundaries ("婊子人妻" is two tags glued together), so try to cover the
+        // Chinese has no word boundaries ("婊子人妻" is two words glued together), so try to cover the
         // unknown token with words the library actually contains.
         val pieces = segmentsOf(token, texts)
         if (pieces.isEmpty()) return TokenTerms(token, emptyList())
 
-        return TokenTerms(token, pieces.map { piece -> listOf(piece) }, segmented = true)
+        // A piece is a word of its own concept, so it gets the same synonym expansion a token would get:
+        // "女子高中生婊子" has to become (jk OR 女子高生 ...) AND (婊子 OR 碧池 ...), not a literal match.
+        return TokenTerms(
+            token,
+            pieces.map { piece -> conceptOf(piece, texts).ifEmpty { listOf(piece) } },
+            segmented = true,
+        )
     }
 
     /**
-     * Greedy longest-match segmentation of an unknown CJK token into known words. Returns the pieces when
-     * the whole token can be covered by at least two known words, otherwise nothing (the token is dropped
-     * or falls back to a literal match as before).
+     * Every spelling of the same concept the library can match:
+     *
+     * - the token itself when the indexed text contains it,
+     * - the members of its synonym group (the library often only knows one spelling),
+     * - the form left after stripping a glued filler or a stray character ("像武田弘光" -> 武田弘光,
+     *   "女子高中生" -> 女子高中), plus that form's own synonym group.
+     *
+     * The synonym table is consulted for the token as typed, not only for the stripped form: stripping is a
+     * blind one character cut, and for "女子高中生" it lands on "女子高中" (a real but unrelated word that
+     * happens to exist in two titles), which must not shadow the group.
+     */
+    private fun conceptOf(
+        token: String,
+        texts: List<String>,
+    ): List<String> {
+        val exact = if (exists(token, texts)) listOf(token) else emptyList()
+        val aliases =
+            if (exact.isEmpty() && !MangaSearchAliases.isAlias(token)) {
+                emptyList()
+            } else {
+                MangaSearchAliases.aliasesOf(token).filter { exists(it, texts) }
+            }
+
+        val stripped = resolve(token, texts)?.takeIf { it != token }
+        val strippedAliases =
+            stripped
+                ?.let { term -> MangaSearchAliases.aliasesOf(term).filter { exists(it, texts) } }
+                .orEmpty()
+
+        return (exact + aliases + listOfNotNull(stripped) + strippedAliases).distinct()
+    }
+
+    /**
+     * Cover of an unknown CJK token by known words, or nothing when no cover exists.
+     *
+     * Two concepts glued together ("婊子人妻", "女子高中生婊子") are tried first and as a single split: the
+     * head does not have to exist literally, it only has to be a concept (女子高中生 lives in the synonym
+     * table, the library spells it 女子高中). After that a dynamic programming cover is used instead of a
+     * greedy longest match: a greedy split of "女子高中生婊子" picks "女子高中", then has to cover "生婊子",
+     * fails, and throws the whole token away - which turned the query into a literal match with zero hits.
      */
     private fun segmentsOf(
         token: String,
@@ -211,25 +253,50 @@ object MangaSearchVocabulary {
         // characters is the shortest meaningful Chinese word.
         if (token.length < 4 || token.any { it.code < 0x2E80 }) return emptyList()
 
-        val pieces = mutableListOf<String>()
-        var index = 0
-        while (index < token.length) {
-            val maxLength = minOf(MAX_SEGMENT_LENGTH, token.length - index)
-            var match: String? = null
-            for (length in maxLength downTo 2) {
-                val candidate = token.substring(index, index + length)
-                if (exists(candidate, texts)) {
-                    match = candidate
-                    break
-                }
+        for (split in token.length - 2 downTo 2) {
+            val head = token.substring(0, split)
+            val tail = token.substring(split)
+            if (conceptOf(head, texts).isNotEmpty() && conceptOf(tail, texts).isNotEmpty()) {
+                return listOf(head, tail)
             }
-            if (match == null) return emptyList()
-
-            pieces += match
-            index += match.length
         }
 
-        return if (pieces.size >= 2) pieces else emptyList()
+        val covers = arrayOfNulls<List<String>>(token.length + 1)
+        covers[token.length] = emptyList()
+
+        for (index in token.length - 1 downTo 0) {
+            var best: List<String>? = null
+            val maxLength = minOf(MAX_SEGMENT_LENGTH, token.length - index)
+            for (length in maxLength downTo 2) {
+                val rest = covers[index + length] ?: continue
+                val candidate = token.substring(index, index + length)
+                if (!exists(candidate, texts)) continue
+
+                val cover = listOf(candidate) + rest
+                if (best == null || isBetterCover(cover, best)) best = cover
+            }
+            covers[index] = best
+        }
+
+        val cover = covers[0] ?: return emptyList()
+        return if (cover.size >= 2) cover else emptyList()
+    }
+
+    /**
+     * Fewer pieces wins; with the same count the longer first word wins, so "女子高中生婊子" becomes
+     * `女子高中生 + 婊子` and not `女子高中 + 婊子` (both cover the token, only one is the word the user typed).
+     */
+    private fun isBetterCover(
+        candidate: List<String>,
+        current: List<String>,
+    ): Boolean {
+        if (candidate.size != current.size) return candidate.size < current.size
+        for (index in candidate.indices) {
+            val candidateLength = candidate[index].length
+            val currentLength = current[index].length
+            if (candidateLength != currentLength) return candidateLength > currentLength
+        }
+        return false
     }
 
     private fun resolve(token: String, texts: List<String>): String? {

@@ -157,6 +157,82 @@ class MangaSearchVocabularyTest {
     }
 
     @Test
+    fun `glued compound is split even when a longer prefix is also a known word`() {
+        // greedy longest match picks 女子高中, then has to cover 生婊子 and gives up -> literal -> 0 hits
+        val plan =
+            MangaSearchVocabulary.plan(
+                "女子高中生婊子",
+                listOf("女子高中 女子高中生 婊子 女高中生"),
+                setOf("婊子"),
+            )
+
+        assertEquals(
+            listOf(listOf("女子高中生", "女高中生"), listOf("婊子")),
+            plan.textGroups,
+        )
+        assertEquals(emptyList(), plan.anyTerms)
+    }
+
+    @Test
+    fun `pieces of a glued compound get the synonym expansion of their token`() {
+        val plan =
+            MangaSearchVocabulary.plan(
+                "女子高中生婊子",
+                listOf("jk 女子高中生 婊子 碧池"),
+                emptySet(),
+            )
+
+        assertEquals(
+            setOf(setOf("女子高中生", "jk"), setOf("婊子", "碧池")),
+            plan.textGroups.map { it.toSet() }.toSet(),
+        )
+    }
+
+    @Test
+    fun `the three jk-bitch wordings plan to the same concepts`() {
+        val texts = listOf("jk 女子高中生 婊子 碧池")
+
+        fun groups(query: String) = MangaSearchVocabulary.plan(query, texts, emptySet()).textGroups.map { it.toSet() }.toSet()
+
+        assertEquals(groups("jk碧池"), groups("jk婊子"))
+        assertEquals(groups("jk婊子"), groups("女子高中生婊子"))
+    }
+
+    @Test
+    fun `a concept the library does not spell is resolved through the synonym table`() {
+        // the library spells it "jk"/"女子高中"; the blind last character strip used to turn 女子高中生 into
+        // the unrelated word 女子高中 and the synonym group was never consulted
+        val plan = MangaSearchVocabulary.plan("女子高中生", listOf("jk 女子高中 婊子"), emptySet())
+
+        assertEquals(listOf(listOf("jk", "女子高中")), plan.textGroups)
+    }
+
+    @Test
+    fun `glued query with a synonym-only head is split into two concepts`() {
+        val plan = MangaSearchVocabulary.plan("女子高中生婊子", listOf("jk 女子高中 婊子 碧池"), emptySet())
+
+        assertEquals(
+            setOf(setOf("jk", "女子高中"), setOf("婊子", "碧池")),
+            plan.textGroups.map { it.toSet() }.toSet(),
+        )
+    }
+
+    @Test
+    fun `whore synonyms are one concept`() {
+        val plan = MangaSearchVocabulary.plan("碧池", listOf("婊子 碧池 びっち"), emptySet())
+
+        assertEquals(listOf(listOf("碧池", "婊子", "びっち")), plan.textGroups)
+    }
+
+    @Test
+    fun `jk and its other spellings are one concept`() {
+        assertTrue(
+            MangaSearchAliases.aliasesOf("女子高中生").containsAll(listOf("jk", "女子高生", "女子校生", "女高中生")),
+        )
+        assertTrue(MangaSearchAliases.aliasesOf("婊子").containsAll(listOf("碧池", "びっち", "bitch")))
+    }
+
+    @Test
     fun `colour words do not expand to colour neutral stockings`() {
         assertTrue(MangaSearchAliases.aliasesOf("白丝").none { it in setOf("长筒袜", "连裤袜") })
         assertTrue(MangaSearchAliases.aliasesOf("白丝").contains("白丝袜"))

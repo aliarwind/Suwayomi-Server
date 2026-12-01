@@ -72,6 +72,10 @@ object MangaSearchRanking {
                 .asSequence()
                 .flatMap { term -> MangaSearchText.tokensOf(term).asSequence() }
                 .distinct()
+                // the cap below keeps a prefix of this list, so the order has to be stable: two wordings of
+                // the same query ("jk婊子" / "jk碧池") expand to the same set of terms in a different order
+                // and would otherwise be scored with a different subset once the cap is hit
+                .sorted()
                 .take(MAX_SCORE_HITS)
                 .toList()
         if (tokens.isEmpty()) return null

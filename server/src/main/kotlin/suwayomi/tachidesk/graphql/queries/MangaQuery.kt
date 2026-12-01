@@ -462,13 +462,35 @@ class MangaQuery {
             ops.reduceOrNull { acc, op -> acc and op }
         }
 
-        // What the LLM tier's hits are ranked by: the writings the model proposed, one per entity. Aliases
-        // are not added here: a book whose series is only stored under a cross language alias would score 0
-        // either way, and the alias expansion of the recall path already decided it is a hit.
+        // What the LLM tier's hits are ranked by: the writings the model proposed, one per entity, widened
+        // with the synonym table. Without the widening two wordings of the same query recall exactly the same
+        // books and still order them differently: "jk碧池" and "jk婊子" both hit the same 152 entries, but a
+        // book that only carries the 碧池 spelling scored 0 under the 婊子 plan and sank to the bottom.
         val llmScoreTerms: List<String> =
             llmPlan?.let { plan ->
-                plan.titleGroups().flatten() + plan.tags + listOfNotNull(plan.author)
+                (plan.titleGroups().flatten() + plan.tags + listOfNotNull(plan.author))
+                    .flatMap { term -> listOf(term) + MangaSearchAliases.aliasesOf(term) }
+                    .distinct()
             }.orEmpty()
+
+        // A query made only of synonym-group words cannot be answered literally: the words are spellings of
+        // concepts, and "jk碧池" (5 books with both spellings) means the same as "jk婊子" (123). The relaxed
+        // tier cannot answer it either, because genre tags of a query are OR-ed there ("妓女、娼妇、婊子"
+        // means any of them) - so the concepts are AND-ed one by one here. A query that also carries a word
+        // outside the table keeps the literal tier ("虐心的NTR" stays 4 books).
+        val onlySynonyms = strictTokens.size > 1 && strictTokens.all { MangaSearchAliases.isAlias(it) }
+        val synonymAndOp: Op<Boolean>? =
+            if (!onlySynonyms) {
+                null
+            } else {
+                strictTokens
+                    .map { token ->
+                        (listOf(token) + MangaSearchAliases.aliasesOf(token))
+                            .distinct()
+                            .map(::recallOp)
+                            .reduce { acc, op -> acc or op }
+                    }.reduce { acc, op -> acc and op }
+            }
 
         // Always try the literal interpretation first: it is the only one that keeps "虐心的NTR" at the few
         // books matching both words instead of degenerating to all NTR entries.
@@ -579,6 +601,7 @@ class MangaQuery {
         val candidates =
             buildList {
                 if (llmOp != null) add(SearchTier(llmOp, LLM_MIN_HITS, llmScoreTerms))
+                if (synonymAndOp != null) add(SearchTier(synonymAndOp, 1L, plan.allTerms + plan.anyTerms))
                 if (strictFirst && strictOp != null) add(SearchTier(strictOp, 1L, strictTokens))
                 if (relaxedOp != null) add(SearchTier(relaxedOp, 1L, plan.allTerms + plan.anyTerms))
                 if (orOp != null) add(SearchTier(orOp, 1L, orTerms))
